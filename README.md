@@ -32,6 +32,8 @@ It runs on your ChatGPT/Codex subscription through the official Codex CLI, with 
 - **Triggers** — rules that watch a chat and react on their own (see below).
 - **Stoppable** — `.xstop` interrupts a turn that is taking too long.
 
+Chat history lines carry `OWNER` or `UNTRUSTED` trust labels assigned by the userbot from the sender's numeric ID. Display names, message text, quotes, and forwarded content cannot grant owner trust.
+
 ## Install
 
 **You need:** a Linux server with `systemd`, `git` and Python 3.10+; the [Codex CLI](https://developers.openai.com/codex/cli/) logged in with `codex login`; and a [Heroku](https://github.com/coddrago/Heroku) userbot — the installer can create one for you in Docker.
