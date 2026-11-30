@@ -24,12 +24,40 @@ import threading
 import re
 import time
 import uuid
+import urllib.request
 from pathlib import Path
 
 from app_server import AppServerClient, AppServerError
 
 
 ROOT = Path(__file__).resolve().parent
+RELAY_ROOT = os.environ.get("JARVIS_RELAY_ROOT")
+_INSTANCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+if RELAY_ROOT:
+    WATCHER_INSTANCES = tuple(x.strip() for x in os.environ.get("JARVIS_WATCHER_INSTANCES", "").split(","))
+    if (not WATCHER_INSTANCES or len(set(WATCHER_INSTANCES)) != len(WATCHER_INSTANCES)
+            or any(not _INSTANCE_RE.fullmatch(x) or x == "_state" for x in WATCHER_INSTANCES)):
+        raise ValueError("JARVIS_WATCHER_INSTANCES must contain distinct valid instance names")
+    if not os.environ.get("JARVIS_RELAY_TOKEN") or os.environ.get("JARVIS_RELAY_TOKENS_JSON"):
+        raise ValueError("per-instance mode requires only JARVIS_RELAY_TOKEN")
+else:
+    WATCHER_INSTANCES = ()
+
+
+def _instance_dir(instance_id: str, leaf: str) -> Path:
+    if not RELAY_ROOT:
+        return {"xask_queue": QUEUE_DIR, "xask_result": RESULT_DIR,
+                "xask_reset": RESET_DIR, "tool_context": TOOL_CONTEXT_DIR}[leaf]
+    if instance_id not in WATCHER_INSTANCES:
+        raise ValueError("instance is not served by this watcher")
+    return Path(RELAY_ROOT) / instance_id / leaf
+
+
+def _request_instance(data: dict, path: Path) -> str:
+    source = path.parent.parent.name if RELAY_ROOT else None
+    if RELAY_ROOT and (source not in WATCHER_INSTANCES or data.get("instance_id") != source):
+        raise ValueError("request instance does not match its queue")
+    return str(data.get("instance_id") or DEFAULT_INSTANCE)
 
 
 def _shared_state_dir(env_name, leaf):
@@ -49,13 +77,15 @@ def _shared_state_dir(env_name, leaf):
     return base_path / leaf
 
 
-QUEUE_DIR = _shared_state_dir("CODEX_JARVIS_XASK_QUEUE", "xask_queue")
-RESULT_DIR = _shared_state_dir("CODEX_JARVIS_XASK_RESULT", "xask_result")
-RESET_DIR = _shared_state_dir("CODEX_JARVIS_XRESET_QUEUE", "xask_reset")
-TOOL_CONTEXT_DIR = _shared_state_dir("CODEX_JARVIS_TOOL_CONTEXT_DIR", "tool_context")
+QUEUE_DIR = _shared_state_dir("CODEX_JARVIS_XASK_QUEUE", "xask_queue") if not RELAY_ROOT else None
+RESULT_DIR = _shared_state_dir("CODEX_JARVIS_XASK_RESULT", "xask_result") if not RELAY_ROOT else None
+RESET_DIR = _shared_state_dir("CODEX_JARVIS_XRESET_QUEUE", "xask_reset") if not RELAY_ROOT else None
+TOOL_CONTEXT_DIR = _shared_state_dir("CODEX_JARVIS_TOOL_CONTEXT_DIR", "tool_context") if not RELAY_ROOT else None
 STATE_DIR = Path(os.environ.get("CODEX_JARVIS_STATE_DIR", str(ROOT / "state")))
 SESSIONS_FILE = STATE_DIR / "sessions.json"
-CODEX_HOME = Path(os.environ.get("CODEX_JARVIS_CODEX_HOME", str(ROOT / "codex_home")))
+CODEX_HOME = Path(os.environ.get("JARVIS_CODEX_HOME" if RELAY_ROOT else "CODEX_JARVIS_CODEX_HOME", str(ROOT / "codex_home")))
+if RELAY_ROOT and not os.environ.get("JARVIS_CODEX_HOME"):
+    raise ValueError("JARVIS_CODEX_HOME is required in per-instance mode")
 INTERNAL_TOOL_RESULT_PREFIX = "[INTERNAL_TOOL_RESULT]"
 
 
@@ -366,13 +396,27 @@ def log(message: str) -> None:
 # explicitly vouched for). The existing explicit send_file tool call never
 # registered anything either; this closes that gap for both paths, not
 # just the new automatic one.
-RELAY_STATE_DIR = str(_shared_state_dir("JARVIS_RELAY_STATE_DIR", "relay_state"))
+RELAY_STATE_DIR = str(_shared_state_dir("JARVIS_RELAY_STATE_DIR", "relay_state")) if not RELAY_ROOT else None
 
 
 def _register_artifact_for_download(instance_id: str, path: str) -> bool:
     resolved = os.path.realpath(path)
     if not os.path.isabs(resolved) or not os.path.isfile(resolved):
         return False
+    if RELAY_ROOT:
+        if instance_id not in WATCHER_INSTANCES:
+            return False
+        payload = json.dumps({"path": resolved, "instance_id": instance_id}).encode()
+        request = urllib.request.Request(
+            os.environ.get("JARVIS_RELAY_URL", "http://127.0.0.1:9092").rstrip("/") + "/artifact",
+            data=payload, headers={"Authorization": "Bearer " + os.environ["JARVIS_RELAY_TOKEN"],
+                                   "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status == 200
+        except OSError:
+            return False
     key = hashlib.sha256(resolved.encode("utf-8", "surrogateescape")).hexdigest()
     target = Path(RELAY_STATE_DIR) / "artifacts" / instance_id / f"{key}.json"
     _atomic_json(target, {"path": resolved})
@@ -380,18 +424,28 @@ def _register_artifact_for_download(instance_id: str, path: str) -> bool:
 
 
 def ensure_dirs() -> None:
-    for path in (QUEUE_DIR, RESULT_DIR, RESET_DIR, TOOL_CONTEXT_DIR, STATE_DIR, CODEX_HOME):
+    paths = (QUEUE_DIR, RESULT_DIR, RESET_DIR, TOOL_CONTEXT_DIR, STATE_DIR, CODEX_HOME) if not RELAY_ROOT else (CODEX_HOME,)
+    for path in paths:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if RELAY_ROOT:
+        for instance_id in WATCHER_INSTANCES:
+            for leaf in ("xask_queue", "xask_result", "xask_reset", "tool_context"):
+                if not _instance_dir(instance_id, leaf).is_dir():
+                    raise FileNotFoundError("relay instance directory is missing")
 
 
 def _atomic_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if RELAY_ROOT:
+        if not path.parent.is_dir():
+            raise FileNotFoundError("relay instance directory is missing")
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     with tmp.open("w", encoding="utf-8") as handle:
         json.dump(value, handle, ensure_ascii=False, separators=(",", ":"))
         handle.flush()
         os.fsync(handle.fileno())
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, 0o660 if RELAY_ROOT else 0o600)
     os.replace(tmp, path)
     directory_fd = os.open(path.parent, os.O_RDONLY)
     try:
@@ -405,8 +459,8 @@ def _atomic_json(path: Path, value: dict) -> None:
 CANCEL_MARKER_TTL_S = 600
 
 
-def _cancel_marker(req_id: str) -> Path:
-    return QUEUE_DIR / f"{req_id}.cancel"
+def _cancel_marker(req_id: str, instance_id: str | None = None) -> Path:
+    return _instance_dir(instance_id, "xask_queue") / f"{req_id}.cancel" if RELAY_ROOT else QUEUE_DIR / f"{req_id}.cancel"
 
 
 def _cancelled_result(req_id: str) -> dict:
@@ -415,7 +469,8 @@ def _cancelled_result(req_id: str) -> dict:
 
 def _tool_context_path(instance_id: str, chat_id: str) -> Path:
     key = f"{instance_id}\0{chat_id}".encode("utf-8")
-    return TOOL_CONTEXT_DIR / f"{hashlib.sha256(key).hexdigest()}.json"
+    directory = _instance_dir(instance_id, "tool_context") if RELAY_ROOT else TOOL_CONTEXT_DIR
+    return directory / f"{hashlib.sha256(key).hexdigest()}.json"
 
 
 class SessionIndex:
@@ -823,6 +878,10 @@ class ChatSession:
         self.thread_id = index.get(instance_id, chat_id)
         self.tool_context_path = _tool_context_path(instance_id, chat_id)
         env = dict(os.environ)
+        if RELAY_ROOT:
+            for key in tuple(env):
+                if "TOKEN" in key.upper() and key != "JARVIS_RELAY_TOKEN":
+                    env.pop(key)
         env["CODEX_HOME"] = str(CODEX_HOME)
         # Kept on the app-server's OWN process env for reference, but this is
         # NOT what actually reaches telegram_actions_mcp.py: Codex does not
@@ -837,7 +896,8 @@ class ChatSession:
         # extra_args and codex app-server --help's own -c documentation.
         env["CODEX_TELEGRAM_CHAT_ID"] = str(chat_id)
         env["CODEX_TELEGRAM_INSTANCE_ID"] = str(instance_id)
-        env["CODEX_TELEGRAM_CONTEXT_DIR"] = str(TOOL_CONTEXT_DIR)
+        context_dir = _instance_dir(instance_id, "tool_context") if RELAY_ROOT else TOOL_CONTEXT_DIR
+        env["CODEX_TELEGRAM_CONTEXT_DIR"] = str(context_dir)
 
         def _toml_str(value):
             return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -854,9 +914,10 @@ class ChatSession:
         mcp_env_entries = {
             "CODEX_TELEGRAM_CHAT_ID": chat_id,
             "CODEX_TELEGRAM_INSTANCE_ID": instance_id,
-            "CODEX_TELEGRAM_CONTEXT_DIR": TOOL_CONTEXT_DIR,
+            "CODEX_TELEGRAM_CONTEXT_DIR": context_dir,
         }
-        for key in ("JARVIS_RELAY_TOKEN", "JARVIS_RELAY_TOKENS_JSON", "JARVIS_RELAY_URL"):
+        relay_keys = ("JARVIS_RELAY_TOKEN", "JARVIS_RELAY_URL") if RELAY_ROOT else ("JARVIS_RELAY_TOKEN", "JARVIS_RELAY_TOKENS_JSON", "JARVIS_RELAY_URL")
+        for key in relay_keys:
             value = os.environ.get(key)
             if value:
                 mcp_env_entries[key] = value
@@ -911,7 +972,7 @@ class ChatSession:
         active.add_notification(method, params)
         progress = active.progress()
         if progress:
-            _atomic_json(RESULT_DIR / f"{active.request_id}.json", {
+            _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{active.request_id}.json", {
                 "done": False, "request_id": active.request_id, "progress": progress,
             })
 
@@ -988,14 +1049,14 @@ class ChatSession:
         language = _language(request.get("language"))
         question = str(request.get("question") or "").strip()
         if not question:
-            _atomic_json(RESULT_DIR / f"{req_id}.json", {
+            _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{req_id}.json", {
                 "done": True, "request_id": req_id, "answer": _text("empty_question", language), "thoughts": [],
             })
             return
-        if _cancel_marker(req_id).exists():
+        if _cancel_marker(req_id, self.instance_id).exists():
             # Stopped while it was waiting for this chat's previous turn.
-            _atomic_json(RESULT_DIR / f"{req_id}.json", _cancelled_result(req_id))
-            _cancel_marker(req_id).unlink(missing_ok=True)
+            _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{req_id}.json", _cancelled_result(req_id))
+            _cancel_marker(req_id, self.instance_id).unlink(missing_ok=True)
             return
         with self.lock:
             if self.resetting:
@@ -1087,7 +1148,7 @@ class ChatSession:
                     log(f"{self.instance_id}:{self.chat_id} interrupt on stop failed: {exc}")
                     client.close()
                 log(f"{self.instance_id}:{self.chat_id} request {req_id} stopped on request")
-                _atomic_json(RESULT_DIR / f"{req_id}.json", _cancelled_result(req_id))
+                _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{req_id}.json", _cancelled_result(req_id))
                 return
             if not finished:
                 try:
@@ -1111,7 +1172,7 @@ class ChatSession:
             for image_path in state.generated_image_paths:
                 if not _register_artifact_for_download(self.instance_id, image_path):
                     log(f"{self.instance_id}:{self.chat_id} could not register generated image {image_path} for download")
-            _atomic_json(RESULT_DIR / f"{req_id}.json", {
+            _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{req_id}.json", {
                 "done": True,
                 "request_id": req_id,
                 "answer": answer,
@@ -1123,10 +1184,10 @@ class ChatSession:
                 # Stopped while the turn was still being set up: whatever that
                 # setup then failed with is not what the user should be told.
                 log(f"{self.instance_id}:{self.chat_id} request {req_id} stopped on request ({exc})")
-                _atomic_json(RESULT_DIR / f"{req_id}.json", _cancelled_result(req_id))
+                _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{req_id}.json", _cancelled_result(req_id))
             else:
                 log(f"{self.instance_id}:{self.chat_id} request failed: {exc}")
-                _atomic_json(RESULT_DIR / f"{req_id}.json", {
+                _atomic_json(_instance_dir(self.instance_id, "xask_result") / f"{req_id}.json", {
                     "done": True,
                     "request_id": req_id,
                     "answer": _text("codex_failed", language, error=_short(str(exc), 1800)),
@@ -1138,7 +1199,7 @@ class ChatSession:
                     self.active = None
             if restricted:
                 client.close()
-            _cancel_marker(req_id).unlink(missing_ok=True)
+            _cancel_marker(req_id, self.instance_id).unlink(missing_ok=True)
             try:
                 with self.tool_context_path.open(encoding="utf-8") as handle:
                     context = json.load(handle)
@@ -1192,7 +1253,9 @@ def _queued_language(path) -> "str | None":
 class Worker:
     def __init__(self):
         ensure_dirs()
-        self.index = SessionIndex(SESSIONS_FILE)
+        self.index = SessionIndex(SESSIONS_FILE) if not RELAY_ROOT else None
+        self.indexes = ({instance: SessionIndex(_instance_dir(instance, "xask_result") / "sessions.json")
+                        for instance in WATCHER_INSTANCES} if RELAY_ROOT else {})
         self.sessions: dict[str, ChatSession] = {}
         self.sessions_lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -1228,16 +1291,18 @@ class Worker:
                 self.pending.task_done()
 
     def recover_processing(self):
-        for path in sorted(QUEUE_DIR.glob("*.json.processing")):
-            req_id = path.name.split(".json.processing", 1)[0]
-            _atomic_json(RESULT_DIR / f"{req_id}.json", {
-                "done": True, "request_id": req_id, "thoughts": [],
-                "answer": _text("restarted", _queued_language(path)),
-            })
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        instances = WATCHER_INSTANCES if RELAY_ROOT else (None,)
+        for instance in instances:
+            for path in sorted(_instance_dir(instance, "xask_queue").glob("*.json.processing")):
+                req_id = path.name.split(".json.processing", 1)[0]
+                _atomic_json(_instance_dir(instance, "xask_result") / f"{req_id}.json", {
+                    "done": True, "request_id": req_id, "thoughts": [],
+                    "answer": _text("restarted", _queued_language(path)),
+                })
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
 
     def _cleanup_idle_sessions(self):
         cutoff = time.monotonic() - SESSION_IDLE_S
@@ -1254,7 +1319,7 @@ class Worker:
         with self.sessions_lock:
             session = self.sessions.get(key)
             if session is None:
-                session = ChatSession(instance_id, chat_id, self.index)
+                session = ChatSession(instance_id, chat_id, self.indexes[instance_id] if RELAY_ROOT else self.index)
                 self.sessions[key] = session
             return session
 
@@ -1264,7 +1329,12 @@ class Worker:
                 data = json.load(handle)
         except Exception:
             return
-        instance_id = str(data.get("instance_id") or DEFAULT_INSTANCE)
+        try:
+            instance_id = _request_instance(data, path)
+        except ValueError:
+            log("rejected reset for foreign instance")
+            path.unlink(missing_ok=True)
+            return
         chat_id = str(data.get("chat_id") or "")
         if not chat_id:
             return
@@ -1277,10 +1347,10 @@ class Worker:
             # the index or create/resume a thread after this point.
             session.begin_reset()
             with session.turn_lock:
-                self.index.remove(instance_id, chat_id)
+                (self.indexes[instance_id] if RELAY_ROOT else self.index).remove(instance_id, chat_id)
                 session.finish_reset()
         else:
-            self.index.remove(instance_id, chat_id)
+            (self.indexes[instance_id] if RELAY_ROOT else self.index).remove(instance_id, chat_id)
         try:
             path.unlink()
         except FileNotFoundError:
@@ -1292,18 +1362,20 @@ class Worker:
         has not started yet is handled by _handle itself when its turn comes;
         a marker nobody consumed is dropped after a while."""
         now = time.time() if now is None else now
-        for marker in QUEUE_DIR.glob("*.cancel"):
-            req_id = marker.name[:-len(".cancel")]
-            with self.sessions_lock:
-                sessions = list(self.sessions.values())
-            for session in sessions:
-                if session.cancel(req_id):
-                    break
-            try:
-                if now - marker.stat().st_mtime > CANCEL_MARKER_TTL_S:
-                    marker.unlink(missing_ok=True)
-            except FileNotFoundError:
-                pass
+        instances = WATCHER_INSTANCES if RELAY_ROOT else (None,)
+        for instance in instances:
+            for marker in _instance_dir(instance, "xask_queue").glob("*.cancel"):
+                req_id = marker.name[:-len(".cancel")]
+                with self.sessions_lock:
+                    sessions = [s for s in self.sessions.values() if not RELAY_ROOT or s.instance_id == instance]
+                for session in sessions:
+                    if session.cancel(req_id):
+                        break
+                try:
+                    if now - marker.stat().st_mtime > CANCEL_MARKER_TTL_S:
+                        marker.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass
 
     def _process_request(self, path: Path) -> None:
         processing = path.with_suffix(path.suffix + ".processing")
@@ -1314,7 +1386,7 @@ class Worker:
         try:
             with processing.open(encoding="utf-8") as handle:
                 request = json.load(handle)
-            instance_id = str(request.get("instance_id") or DEFAULT_INSTANCE)
+            instance_id = _request_instance(request, processing)
             chat_id = str(request.get("chat_id") or "")
             if not chat_id:
                 raise ValueError("queue item has no chat_id")
@@ -1322,7 +1394,8 @@ class Worker:
             self._session(instance_id, session_chat_id or chat_id).handle(request)
         except Exception as exc:
             req_id = processing.stem.split(".", 1)[0]
-            _atomic_json(RESULT_DIR / f"{req_id}.json", {
+            result_dir = _instance_dir(processing.parent.parent.name, "xask_result") if RELAY_ROOT else RESULT_DIR
+            _atomic_json(result_dir / f"{req_id}.json", {
                 "done": True, "request_id": req_id, "answer": _text("queue_error", _queued_language(processing), error=exc), "thoughts": [],
             })
         finally:
@@ -1332,14 +1405,15 @@ class Worker:
                 pass
 
     def run(self) -> None:
-        log(f"started; queue={QUEUE_DIR} result={RESULT_DIR} codex_home={CODEX_HOME}")
+        log(f"started; queue={QUEUE_DIR if not RELAY_ROOT else RELAY_ROOT} result={RESULT_DIR if not RELAY_ROOT else RELAY_ROOT} codex_home={CODEX_HOME}")
         self.recover_processing()
         while not self.stop_event.is_set():
             try:
-                for reset in sorted(RESET_DIR.glob("*.json")):
-                    self._process_reset(reset)
-                for path in sorted(QUEUE_DIR.glob("*.json")):
-                    self.admit(path)
+                for instance in WATCHER_INSTANCES if RELAY_ROOT else (None,):
+                    for reset in sorted(_instance_dir(instance, "xask_reset").glob("*.json")):
+                        self._process_reset(reset)
+                    for path in sorted(_instance_dir(instance, "xask_queue").glob("*.json")):
+                        self.admit(path)
                 self._apply_cancel_markers()
                 self._cleanup_idle_sessions()
             except Exception as exc:

@@ -159,6 +159,22 @@ Tests: `./scripts/run_tests.sh` (the worker; the relay and modules are tested in
 
 </details>
 
+## Optional tenant watcher
+
+The existing `setup.sh` and `codex-jarvis.service` remain the standard public installation. A tenant deployment uses the per-instance relay layout provisioned by telegram-ai-core and a separate watcher service. `setup.sh` does not start this path.
+
+When `JARVIS_RELAY_ROOT` is set, `JARVIS_WATCHER_INSTANCES` names the instances served by this process (comma-separated, distinct names matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, except `_state`). The watcher polls `<root>/<instance>/xask_queue` and `xask_reset`, writes `<root>/<instance>/xask_result`, and uses `<root>/<instance>/tool_context` for Telegram actions. It rejects queue items whose `instance_id` differs from the containing instance. The relay's `relay-instance ensure` prepares these directories and their `telegram-relay` group ownership. The watcher does not change their modes. Result, progress, tool-context and chat-map files are `0660`; the unit uses `UMask=0007`. The watcher cannot access relay `_state` or `_config`.
+
+`JARVIS_CODEX_HOME` is required in tenant mode and applies to every instance served by that watcher. It points to `<tenant-home>/.codex-jarvis`, which has a link `auth.json -> ../.codex-bridge/auth.json`. Only the login is shared with the Codex bridge: this watcher's `config.toml`, SQLite state and `sessions/` live in `.codex-jarvis`. Without `JARVIS_RELAY_ROOT`, the existing shared queues, `CODEX_JARVIS_CODEX_HOME`, state map and file modes are unchanged.
+
+The Telegram actions MCP runs with `/opt/telegram-ai/relay/.venv/bin/python` and the copy at `/opt/telegram-ai/codex-ask/telegram_actions_mcp.py`. Codex needs the MCP command in its own `config.toml`, and the watcher supplies `CODEX_TELEGRAM_CHAT_ID`, `CODEX_TELEGRAM_INSTANCE_ID`, `CODEX_TELEGRAM_CONTEXT_DIR`, `JARVIS_RELAY_URL`, and only `JARVIS_RELAY_TOKEN` through the app-server MCP environment override. The tenant's network policy must allow the relay URL. Keep one token for that instance in the private environment file; do not include the shared token map.
+
+For manual deployment, provision the relay instance first, then run `install-tenant-watcher.sh <tenant-id> <instance>` as root during a deployment window. It stages root-owned worker code, `app_server.py`, neutral personas and the core MCP script under `/opt/telegram-ai/codex-ask`; it creates the tenant's Codex home, a secret-free `config.toml`, the login link, and a private environment template if absent. It does not install or start a service. `/opt/telegram-ai/relay/.venv` supplies Python and MCP dependencies and must be readable and executable by the tenant. The watcher never loads another tenant's workspace code. Fill `codex-ask.env.example`'s placeholders in the tenant environment file, including only that instance's token; review the model, effort, owner details and working directory. Install `codex-jarvis@.service` and either `systemd/codex-jarvis-member.conf.example` or `systemd/codex-jarvis-admin.conf.example` as a service drop-in. The admin drop-in selects `ai-admins.slice`; the member uses `ai-tenants-%i.slice`. Filesystem ownership restricts relay access to the tenant's own instance leaves.
+
+To preserve `.xask` conversations, run `tools/migrate_xask_sessions.py --instance <instance> --tenant-id <tenant-id> --old-codex-home <old-worker-codex-home> --old-state-dir <old-worker-state-dir> --relay-root <relay-root>` first. It defaults to a read-only dry run. `--execute` requires root and copies rollout files, thread databases and this instance's `sessions.json` chat map into the tenant layout. It rewrites the old absolute Codex-home and working-directory paths in rollouts, `threads.rollout_path` and `cwd`; pass `--old-cwd` and `--new-cwd` if their defaults differ from the actual worker settings. It checks copied sizes and SHA-256, runs SQLite integrity checks, and counts stale mapped threads that the watcher will start again. Existing target files require `--force`. The source remains available for rollback. The migration expects a dedicated source chat map; it refuses one containing other instances so their conversations cannot be copied into this tenant.
+
+After active turns finish, an operator can return to the original unit with `systemctl stop codex-jarvis@<tenant-id>.service && systemctl start codex-jarvis.service`. Keep the original Codex home and chat map for that rollback.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
