@@ -99,11 +99,28 @@ def run(args):
     rollout_names = {source.name for source, _ in files if source.suffix == ".jsonl"}
     stale.update(thread for thread in mapped if not any(name.endswith(thread + ".jsonl") for name in rollout_names))
     selected_map = {key: value for key, value in raw_map.items() if value not in stale}
-    targets = [target for _, target in files + databases] + [map_target]
+    persona_pairs = []
+    old_persona_dir = getattr(args, "old_persona_dir", None)
+    target_personas = Path(args.relay_root) / args.instance / "personas"
+    if old_persona_dir:
+        if not target_personas.is_dir() or target_personas.is_symlink():
+            raise FileNotFoundError("target personas directory missing or linked")
+        old_personas = Path(old_persona_dir)
+        if old_personas.is_symlink() or (old_personas / ".lang").is_symlink() or (target_personas / ".lang").is_symlink():
+            raise ValueError("linked persona directory")
+        candidates = [(old_personas / f"{args.instance}.md", target_personas / f"{args.instance}.md")]
+        candidates += [(source, target_personas / ".lang" / source.name)
+                       for source in sorted((old_personas / ".lang").glob(f"{args.instance}.*"))]
+        for source, target in candidates:
+            if source.is_symlink():
+                raise ValueError("symlink in source personas")
+            if source.is_file():
+                persona_pairs.append((source, target))
+    targets = [target for _, target in files + databases + persona_pairs] + [map_target]
     collisions = [path for path in targets if path.exists() or path.is_symlink()]
     if collisions and not args.force:
         raise FileExistsError(f"{len(collisions)} target file(s) exist; use --force")
-    total_bytes = sum(source.stat().st_size for source, _ in files + databases)
+    total_bytes = sum(source.stat().st_size for source, _ in files + databases + persona_pairs)
     print(f"{'EXECUTE' if args.execute else 'DRY RUN'}: {len(files)} rollout files, "
           f"{len(databases)} databases, {total_bytes} source bytes, {len(mapped)} mapped threads")
     print(f"Stale mapped threads (will start fresh): {len(stale)}")
@@ -158,6 +175,23 @@ def run(args):
         raise IOError("chat map copy verification failed")
     os.chown(map_target, account.pw_uid, grp.getgrnam("telegram-relay").gr_gid)
     os.chmod(map_target, 0o660)
+    if persona_pairs:
+        relay_gid = grp.getgrnam("telegram-relay").gr_gid
+        lang_dir = target_personas / ".lang"
+        if any(target.parent == lang_dir for _, target in persona_pairs):
+            if not lang_dir.exists():
+                lang_dir.mkdir(mode=0o2770)
+            os.chown(lang_dir, account.pw_uid, relay_gid)
+            os.chmod(lang_dir, 0o2770)
+        for source, target in persona_pairs:
+            if target.is_symlink():
+                raise ValueError("symlink at persona target")
+            original = source.read_bytes()
+            shutil.copyfile(source, target)
+            if target.stat().st_size != len(original) or digest(target.read_bytes()) != digest(original):
+                raise IOError("persona copy verification failed")
+            os.chown(target, account.pw_uid, relay_gid)
+            os.chmod(target, 0o660)
     print(f"Verified {len(destination_ids)} database threads, rollout hashes, and SQLite integrity")
 
 
@@ -171,6 +205,7 @@ def main(argv=None):
     parser.add_argument("--old-cwd", help="old CodexAsk working directory (default: beside old Codex home)")
     parser.add_argument("--new-cwd", help="tenant CodexAsk working directory (default: tenant workspace)")
     parser.add_argument("--relay-root", default="/var/lib/telegram-ai/relay")
+    parser.add_argument("--old-persona-dir", help="copy this instance's editable persona and language record")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--dry-run", action="store_true", help="read-only report (default)")

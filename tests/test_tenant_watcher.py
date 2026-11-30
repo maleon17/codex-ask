@@ -24,7 +24,7 @@ def load(path, name):
 def tenant(monkeypatch, tmp_path):
     root = tmp_path / "relay"
     for instance in ("alpha", "beta"):
-        for leaf in ("xask_queue", "xask_result", "xask_reset", "tool_context"):
+        for leaf in ("xask_queue", "xask_result", "xask_reset", "tool_context", "personas"):
             (root / instance / leaf).mkdir(parents=True)
     home = tmp_path / "codex-home"
     monkeypatch.setenv("JARVIS_RELAY_ROOT", str(root))
@@ -32,6 +32,7 @@ def tenant(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_CODEX_HOME", str(home))
     monkeypatch.setenv("JARVIS_RELAY_TOKEN", "own-token")
     monkeypatch.setenv("FOREIGN_TOKEN", "foreign-token")
+    monkeypatch.setenv("JARVIS_PERSONA_DIR", str(root / "beta/personas"))
     w = load(ROOT / "codex_ask_watcher.py", "tenant_watcher")
     monkeypatch.setattr(w, "AppServerClient", FakeClient)
     return w, root, home
@@ -72,6 +73,33 @@ def test_queues_resets_and_permissions(tenant):
         assert not foreign_reset.exists()
     finally:
         worker.close()
+
+
+def test_persona_is_scoped_with_safe_fallbacks(tenant):
+    w, root, _ = tenant
+    alpha = root / "alpha/personas"
+    beta = root / "beta/personas"
+    (beta / "alpha.md").write_text("Foreign")
+    (alpha / "default.md").write_text("Default")
+    assert w.load_persona("alpha", "en") == "Default"
+    own = alpha / "alpha.md"
+    own.write_text("Own")
+    assert w.load_persona("alpha", "en") == "Own"
+    own.unlink()
+    own.symlink_to(beta / "alpha.md")
+    assert w.load_persona("alpha", "en") == "Default"
+    own.unlink()
+    os.mkfifo(own)
+    assert w.load_persona("alpha", "en") == "Default"
+    own.unlink()
+    with open(own, "wb") as out:
+        out.truncate(w._PERSONA_READ_CAP + 1)
+    assert w.load_persona("alpha", "en") == "Default"
+    own.unlink()
+    (alpha / "default.md").unlink()
+    alpha.rmdir()
+    alpha.symlink_to(beta, target_is_directory=True)
+    assert w.load_persona("alpha", "en") != "Foreign"
 
 
 def test_cancel_is_scoped_and_child_env_has_one_token(tenant, monkeypatch):
@@ -149,14 +177,23 @@ def test_migration_dry_run_copy_and_stale(monkeypatch, tmp_path):
     (state / "sessions.json").write_text(json.dumps({"alpha:42": "thread-one", "alpha:99": "expired"}))
     relay = tmp_path / "relay"
     (relay / "alpha" / "xask_result").mkdir(parents=True)
+    target_personas = relay / "alpha" / "personas"
+    target_personas.mkdir()
+    old_personas = tmp_path / "old-personas"
+    (old_personas / ".lang").mkdir(parents=True)
+    (old_personas / "alpha.md").write_text("secret persona")
+    (old_personas / ".lang/alpha.json").write_text('{"language":"en"}')
+    (old_personas / ".lang/alpha.source.md").write_text("original persona")
     monkeypatch.setattr(migration.pwd, "getpwnam", lambda _: SimpleNamespace(
         pw_dir=str(tenant_home), pw_uid=os.getuid(), pw_gid=os.getgid()))
     monkeypatch.setattr(migration.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=os.getgid()))
+    monkeypatch.setattr(migration.os, "chown", lambda *args: None)
     args = SimpleNamespace(instance="alpha", tenant_id="12345", tenant_home=str(tenant_home),
                            old_codex_home=str(source), old_state_dir=str(state), relay_root=str(relay),
-                           old_cwd=None, new_cwd=None, execute=False, force=False)
+                           old_cwd=None, new_cwd=None, old_persona_dir=str(old_personas), execute=False, force=False)
     migration.run(args)
     assert not tenant_home.exists()
+    assert list(target_personas.iterdir()) == []
     args.execute = True
     monkeypatch.setattr(migration.os, "geteuid", lambda: 0)
     migration.run(args)
@@ -167,5 +204,11 @@ def test_migration_dry_run_copy_and_stale(monkeypatch, tmp_path):
         assert copied.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     copied_map = json.loads((relay / "alpha" / "xask_result" / "sessions.json").read_text())
     assert copied_map == {"alpha:42": "thread-one"}
+    assert (target_personas / "alpha.md").read_text() == "secret persona"
+    assert stat.S_IMODE((target_personas / "alpha.md").stat().st_mode) == 0o660
+    assert stat.S_IMODE((target_personas / ".lang").stat().st_mode) == 0o2770
+    assert stat.S_IMODE((target_personas / ".lang/alpha.json").stat().st_mode) == 0o660
     with pytest.raises(FileExistsError):
         migration.run(args)
+    args.force = True
+    migration.run(args)
