@@ -159,6 +159,45 @@ def test_invalid_instance_and_token_settings(monkeypatch, tmp_path):
             load(ROOT / "codex_ask_watcher.py", "bad_watcher")
 
 
+def test_migration_rewrites_paths_stored_through_a_symlinked_old_home(monkeypatch, tmp_path):
+    migration = load(ROOT / "tools" / "migrate_xask_sessions.py", "xask_migration_link")
+    tenant_home = tmp_path / "tenant"
+    real = tmp_path / "real" / "codex_home"
+    (real / "sessions").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "real")
+    stored = link / "codex_home"
+    (real / "sessions" / "rollout-thread-one.jsonl").write_text(
+        json.dumps({"cwd": str(stored)}) + "\n")
+    db = sqlite3.connect(real / "state_5.sqlite")
+    db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT)")
+    db.execute("INSERT INTO threads VALUES (?, ?, ?)",
+               ("thread-one", str(stored / "sessions" / "rollout-thread-one.jsonl"), str(stored)))
+    db.commit()
+    db.close()
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "sessions.json").write_text(json.dumps({"alpha:42": "thread-one"}))
+    relay = tmp_path / "relay"
+    (relay / "alpha" / "xask_result").mkdir(parents=True)
+    (relay / "alpha" / "personas").mkdir()
+    monkeypatch.setattr(migration.pwd, "getpwnam", lambda _: SimpleNamespace(
+        pw_dir=str(tenant_home), pw_uid=os.getuid(), pw_gid=os.getgid()))
+    monkeypatch.setattr(migration.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=os.getgid()))
+    monkeypatch.setattr(migration.os, "chown", lambda *args: None)
+    monkeypatch.setattr(migration.os, "geteuid", lambda: 0)
+    args = SimpleNamespace(instance="alpha", tenant_id="12345", tenant_home=str(tenant_home),
+                           old_codex_home=str(stored), old_state_dir=str(state), relay_root=str(relay),
+                           old_cwd=None, new_cwd=None, old_persona_dir=None, execute=True, force=False)
+    migration.run(args)
+    new_home = tenant_home / ".codex-jarvis"
+    assert str(link) not in (new_home / "sessions" / "rollout-thread-one.jsonl").read_text()
+    with sqlite3.connect(new_home / "state_5.sqlite") as copied:
+        path, cwd = copied.execute("SELECT rollout_path, cwd FROM threads").fetchone()
+        assert path.startswith(str(new_home)) and str(link) not in path
+        assert str(link) not in cwd
+
+
 def test_migration_dry_run_copy_and_stale(monkeypatch, tmp_path):
     migration = load(ROOT / "tools" / "migrate_xask_sessions.py", "xask_migration")
     tenant_home = tmp_path / "tenant"

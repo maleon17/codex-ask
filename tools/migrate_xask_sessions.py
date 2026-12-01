@@ -58,6 +58,15 @@ def run(args):
     target_home = Path(args.tenant_home or account.pw_dir) / ".codex-jarvis"
     old_cwd = Path(args.old_cwd).expanduser().resolve() if args.old_cwd else old_home.parent / "workspace"
     new_cwd = Path(args.new_cwd) if args.new_cwd else Path(args.tenant_home or account.pw_dir) / "workspace"
+    # Stored paths use the spelling the old install had, which can differ from the
+    # resolved one when the old home is reached through a symbolic link.
+    given_home = Path(os.path.abspath(Path(args.old_codex_home).expanduser()))
+    given_cwd = (Path(os.path.abspath(Path(args.old_cwd).expanduser())) if args.old_cwd
+                 else given_home.parent / "workspace")
+    pairs = [(str(old_home), str(target_home)), (str(old_cwd), str(new_cwd))]
+    for before, after in ((str(given_home), str(target_home)), (str(given_cwd), str(new_cwd))):
+        if all(before != known for known, _ in pairs):
+            pairs.append((before, after))
     map_source = Path(args.old_state_dir).expanduser() / "sessions.json"
     map_target = Path(args.relay_root) / args.instance / "xask_result" / "sessions.json"
     if not old_home.is_dir() or not map_source.is_file():
@@ -136,8 +145,9 @@ def run(args):
         os.chown(target.parent, account.pw_uid, account.pw_gid)
         os.chmod(target.parent, 0o700)
         original = source.read_bytes()
-        rewritten = (original.replace(os.fsencode(old_home), os.fsencode(target_home))
-                     .replace(os.fsencode(old_cwd), os.fsencode(new_cwd)))
+        rewritten = original
+        for before, after in pairs:
+            rewritten = rewritten.replace(os.fsencode(before), os.fsencode(after))
         target.write_bytes(rewritten)
         if target.stat().st_size != len(rewritten) or digest(target.read_bytes()) != digest(rewritten):
             raise IOError("rollout copy verification failed")
@@ -153,7 +163,8 @@ def run(args):
             with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as old_db, sqlite3.connect(snapshot) as new_db:
                 old_db.backup(new_db)
             with sqlite3.connect(snapshot) as db:
-                rewrite_database(db, str(old_home), str(target_home), str(old_cwd), str(new_cwd))
+                for before, after in pairs:
+                    rewrite_database(db, before, after, before, after)
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError("database integrity check failed")
