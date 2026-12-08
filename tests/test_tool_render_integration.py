@@ -20,13 +20,13 @@ def test_mcp_and_dynamic_calls_hide_private_text(monkeypatch):
     monkeypatch.setattr(watcher, "tool_render", _renderer())
     for kind in ("mcp_tool_call", "dynamic_tool_call"):
         item = {"type": kind, "server": "telegram_actions", "tool": "read_history",
-                "arguments": {"chat": "SECRET_CHAT", "count": 2},
-                "result": {"content": [{"type": "text", "text": "SECRET_MESSAGE"}]},
-                "contentItems": [{"type": "text", "text": "SECRET_MESSAGE"}]}
+                "arguments": {"chat": "Family", "count": 2},
+                "result": {"content": [{"type": "text", "text": "[id=1, 08.12 10:51, name=Alex]: SECRET_MESSAGE"}]},
+                "contentItems": [{"type": "text", "text": "[id=1, 08.12 10:51, name=Alex]: SECRET_MESSAGE"}]}
         label, content = watcher._item_label(item, "ru")
         blocks = watcher._item_result_blocks(item, "ru")
-        assert label == "📜 Чтение истории" and "2 сообщения" in content
-        assert "SECRET_CHAT" not in str((label, content, blocks))
+        assert label == "📜 Чтение истории" and "текст скрыт 🔒" in content
+        assert "Family" in content
         assert "SECRET_MESSAGE" not in str(blocks)
         assert blocks[0][0].startswith("✅ прочитано")
 
@@ -108,12 +108,12 @@ def test_progress_uses_plain_call_and_private_result(monkeypatch):
     monkeypatch.setattr(watcher, "tool_render", _renderer())
     state = watcher.TurnState("request", language="ru")
     state.current_item = {"type": "mcp_tool_call", "tool": "read_history",
-                          "arguments": {"chat": "SECRET_CHAT", "count": 1},
-                          "result": {"content": [{"text": "SECRET_MESSAGE"}]}}
+                          "arguments": {"chat": "Family", "count": 1},
+                          "result": {"content": [{"text": "[id=1, 08.12 10:51, name=Alex]: SECRET_MESSAGE"}]}}
     shown = state._progress_value()
-    assert "<b>📜 Чтение истории</b>" in shown and "1 сообщение" in shown
+    assert "<b>📜 Чтение истории</b>" in shown and "текст скрыт 🔒" in shown
     assert "<pre>1 сообщений</pre>" not in shown
-    assert "SECRET_CHAT" not in shown and "SECRET_MESSAGE" not in shown
+    assert "Family" in shown and "SECRET_MESSAGE" not in shown
 
 
 def test_server_name_participates_in_privacy_rules(monkeypatch):
@@ -166,3 +166,15 @@ def test_web_search_started_shows_running_not_done(monkeypatch):
     completed_without_results = {"type": "web_search", "query": "q", "_completed": True, "results": None}
     label, html = watcher._item_label(completed_without_results, "ru")
     assert "готово" in html and "⏳" not in html
+
+
+def test_mcp_history_current_and_foreign(monkeypatch):
+    watcher=load_worker(); monkeypatch.setattr(watcher,'tool_render',_renderer())
+    row='[id=1, 08.12 10:51, name=Alex]: sample message'
+    for chat,visible in [('this',True),('Family',False)]:
+        item={'type':'mcp_tool_call','server':'telegram_actions','tool':'read_history',
+              'arguments':{'chat':chat},'result':{'content':[{'type':'text','text':row}]}}
+        shown=watcher._item_label(item,'ru')[1]
+        assert ('sample message' in shown) == visible
+        assert '10:51 · Alex' in shown
+        if not visible: assert 'текст скрыт 🔒' in shown

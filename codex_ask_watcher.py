@@ -723,11 +723,11 @@ def _item_label(item: dict, language: "str | None" = None) -> tuple[str, str]:
     if kind == "mcp_tool_call":
         name = ".".join(filter(None, (item.get("server"), item.get("tool")))) or "Telegram tool"
         tail = _mcp_name(item).rsplit('__', 1)[-1]
-        if tool_render is not None and hasattr(tool_render, 'apply_result') and tail in ('Grep','Glob','WebSearch') and (item.get('result') is not None or item.get('error')):
+        if tool_render is not None and hasattr(tool_render, 'apply_result') and tail in ('Grep','Glob','WebSearch','Read','read_history','search_chat','view_attachment','resolve_person','list_chat_members','list_triggers','register_trigger','edit_trigger','remove_trigger') and (item.get('result') is not None or item.get('error')):
             result = item.get('result')
             if isinstance(result, dict): result = result.get('content') or result.get('contentItems') or result
             view = tool_render.render_view(tail, item.get('arguments') or {}, language)
-            tool_render.apply_result(view, tail, _item_text(item.get('error') or result), bool(item.get('error')), language)
+            tool_render.apply_result(view, tail, _item_text(item.get('error') or result), bool(item.get('error')), language, tool_input=item.get('arguments') or {})
             return view.title, tool_render.to_html(view)
         rendered = _render_call(_mcp_name(item) or name, item.get("arguments") or {}, language, item.get("_visible_text", ""), item.get("_name_hints", {}))
         if rendered is not None:
@@ -736,9 +736,9 @@ def _item_label(item: dict, language: "str | None" = None) -> tuple[str, str]:
     if kind == "dynamic_tool_call":
         name = ".".join(filter(None, (item.get("namespace"), item.get("tool")))) or _text("tool", language)
         tail = _mcp_name(item).rsplit('__', 1)[-1]
-        if tool_render is not None and hasattr(tool_render, 'apply_result') and tail in ('Grep','Glob','WebSearch') and (item.get('contentItems') is not None or item.get('error')):
+        if tool_render is not None and hasattr(tool_render, 'apply_result') and tail in ('Grep','Glob','WebSearch','Read','read_history','search_chat','view_attachment','resolve_person','list_chat_members','list_triggers','register_trigger','edit_trigger','remove_trigger') and (item.get('contentItems') is not None or item.get('error')):
             view = tool_render.render_view(tail, item.get('arguments') or {}, language)
-            tool_render.apply_result(view, tail, _item_text(item.get('error') or item.get('contentItems')), bool(item.get('error')), language)
+            tool_render.apply_result(view, tail, _item_text(item.get('error') or item.get('contentItems')), bool(item.get('error')), language, tool_input=item.get('arguments') or {})
             return view.title, tool_render.to_html(view)
         rendered = _render_call(_mcp_name(item) or name, item.get("arguments") or {}, language, item.get("_visible_text", ""), item.get("_name_hints", {}))
         if rendered is not None:
@@ -893,7 +893,7 @@ class TurnState:
                     lines.append(escaped if item.get("type") in ("mcp_tool_call", "dynamic_tool_call")
                                  and tool_render is not None else f"<pre>{escaped}</pre>")
                 inline_result = (structured and item.get('type') in ('mcp_tool_call','dynamic_tool_call')
-                                 and _mcp_name(item).rsplit('__', 1)[-1] in ('Grep','Glob','WebSearch')
+                                 and _mcp_name(item).rsplit('__', 1)[-1] in ('Grep','Glob','WebSearch','Read','read_history','search_chat','view_attachment','resolve_person','list_chat_members','list_triggers','register_trigger','edit_trigger','remove_trigger')
                                  and (item.get('result') is not None or item.get('contentItems') is not None or item.get('error')))
                 for result_label, result_content in ([] if inline_result else _item_result_blocks(item, self.language)):
                     if item.get("type") in ("mcp_tool_call", "dynamic_tool_call") and tool_render is not None and not result_content:
