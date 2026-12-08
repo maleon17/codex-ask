@@ -1,14 +1,23 @@
 """Hermetic live-progress privacy checks for the Codex worker."""
 
 import builtins
+import os
 import importlib.util
+import pytest
 from pathlib import Path
 
 from test_review_x_regressions import ROOT, load_worker
 
 
 def _renderer():
-    path = ROOT.parent / "telegram-ai-core" / "tool_render.py"
+    candidates = []
+    base = os.environ.get("TELEGRAM_AI_CORE_DIR")
+    if base:
+        candidates.append(Path(base) / "tool_render.py")
+    candidates.append(ROOT.parent / "telegram-ai-core" / "tool_render.py")
+    path = next((c for c in candidates if c.is_file()), None)
+    if path is None:
+        pytest.skip("telegram-ai-core checkout not found (set TELEGRAM_AI_CORE_DIR)")
     spec = importlib.util.spec_from_file_location("test_core_tool_render", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
