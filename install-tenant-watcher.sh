@@ -25,12 +25,14 @@ codex_home="${tenant_home}/.codex-jarvis"
 [[ -x /opt/telegram-ai/relay/.venv/bin/python ]] || { echo "Missing /opt/telegram-ai/relay/.venv" >&2; exit 1; }
 [[ -x /opt/codex/bin/codex ]] || { echo "Missing tenant Codex CLI" >&2; exit 1; }
 [[ -f "${core_source}/telegram_actions_mcp.py" ]] || { echo "Missing core MCP source" >&2; exit 1; }
+[[ -f "${core_source}/tool_render.py" ]] || { echo "Missing core tool renderer" >&2; exit 1; }
 [[ -f "${tenant_home}/.codex-bridge/auth.json" ]] || { echo "Missing tenant Codex bridge auth" >&2; exit 1; }
 id "$tenant_user" >/dev/null
 install -d -o root -g root -m 0755 "$destination" "$destination/personas"
 install -o root -g root -m 0755 "${source_dir}/codex_ask_watcher.py" "$destination/codex_ask_watcher.py"
 install -o root -g root -m 0644 "${source_dir}/app_server.py" "$destination/app_server.py"
 install -o root -g root -m 0644 "${core_source}/telegram_actions_mcp.py" "$destination/telegram_actions_mcp.py"
+install -o root -g root -m 0644 "${core_source}/tool_render.py" "$destination/tool_render.py"
 for source_file in "${source_dir}"/personas/default*.md.example; do
     install -o root -g root -m 0644 "$source_file" "$destination/personas/$(basename "$source_file")"
 done

@@ -29,6 +29,14 @@ import uuid
 import urllib.request
 from pathlib import Path
 
+if os.environ.get('JARVIS_TOOL_RENDER') == 'legacy':
+    tool_render = None
+else:
+    try:
+        import tool_render
+    except ImportError:
+        tool_render = None
+
 from app_server import AppServerClient, AppServerError
 
 
@@ -606,6 +614,59 @@ def _item_text(value: object) -> str:
     return str(value)
 
 
+def _display_command(command: object) -> str:
+    """Remove a conventional login-shell wrapper for display only."""
+    if not isinstance(command, str):
+        return command
+    match = re.fullmatch(r"(?:/usr/bin/zsh|/bin/zsh|bash|/bin/bash) -lc (.+)|sh -c (.+)", command, re.DOTALL)
+    if not match:
+        return command
+    quoted = match.group(1) or match.group(2)
+    if len(quoted) < 2 or quoted[0] not in ("'", '"') or quoted[-1] != quoted[0]:
+        return quoted
+    inner = quoted[1:-1]
+    if quoted[0] == "'":
+        return inner if "'" not in inner else command
+    # Only simple double quotes are unambiguous without shell expansion.
+    return inner if not any(char in inner for char in ('"', '$', '`', '\\')) else command
+
+
+def _mcp_name(item: dict) -> str:
+    """Full tool name as Claude reports it (mcp__server__tool), so the shared
+    renderer's name-based privacy rules behave the same on both sides."""
+    tool = item.get("tool") or ""
+    server = item.get("server") or item.get("namespace")
+    return f"mcp__{server}__{tool}" if server and tool else tool
+
+
+def _render_call(name, arguments, language, visible_text="", name_hints=None):
+    if tool_render is not None:
+        try:
+            if hasattr(tool_render, "render_view"):
+                view = tool_render.render_view(name, arguments, language, {"visible_text": visible_text, "name_hints": name_hints or {}})
+                return view.title, tool_render.to_html(view)
+            label, content, _ = tool_render.render_tool_call(name, arguments, language)
+            return label, content
+        except Exception:
+            pass
+    return None
+
+
+def _render_result(name, arguments, result, is_error, language):
+    if name.rsplit('__', 1)[-1] in ('Bash', 'WebFetch'):
+        return None
+    if tool_render is not None:
+        try:
+            if name.rsplit('__', 1)[-1] in ('Grep', 'Glob', 'WebSearch'):
+                return tool_render.render_tool_result(name, arguments, result, is_error, language)
+            if hasattr(tool_render, "render_result_line"):
+                return [(tool_render.render_result_line(name, arguments, result, is_error, language), "")]
+            return tool_render.render_tool_result(name, arguments, result, is_error, language)
+        except Exception:
+            pass
+    return None
+
+
 def _item_label(item: dict, language: "str | None" = None) -> tuple[str, str]:
     """Return a Claude-style (label, input) pair for one app-server item.
 
@@ -617,10 +678,20 @@ def _item_label(item: dict, language: "str | None" = None) -> tuple[str, str]:
     command is running.
     """
     kind = item.get("type", "unknown")
+    if kind == "command_execution" and tool_render is not None and hasattr(tool_render, "render_view"):
+        command = _display_command(item.get("command") or item.get("commandLine") or "")
+        view = tool_render.render_view("Bash", {"command": command}, language, {"visible_text": item.get("_visible_text", "")})
+        return view.title, tool_render.to_html(view)
     if kind == "command_execution":
-        return "🔧 Bash", _short(item.get("command") or item.get("commandLine") or "")
+        command = _display_command(item.get("command") or item.get("commandLine") or "")
+        return "🔧 Bash", _short(tool_render.mask_secrets(command) if tool_render and hasattr(tool_render, "mask_secrets") else command)
+    if kind == "file_change" and tool_render is not None and hasattr(tool_render, "render_view"):
+        view = tool_render.render_view("fileChange", item, language, {"visible_text": item.get("_visible_text", "")})
+        return view.title, tool_render.to_html(view)
     if kind == "file_change":
         changes = item.get("changes") or []
+        if isinstance(changes, dict):
+            changes = [dict(path=path, **(change if isinstance(change, dict) else {})) for path, change in changes.items()]
         paths = []
         for change in changes if isinstance(changes, list) else [changes]:
             if isinstance(change, dict) and change.get("path"):
@@ -632,6 +703,15 @@ def _item_label(item: dict, language: "str | None" = None) -> tuple[str, str]:
                 ), language)
                 paths.append(f"{change['path']} — {suffix}")
         return _text("file_change", language), _short("\n".join(paths) or item.get("path") or "")
+    if kind == "web_search" and tool_render is not None and hasattr(tool_render, "render_view"):
+        action = item.get("action") or {}
+        query = item.get("query") or (action.get("query") or action.get("url") if isinstance(action, dict) else "")
+        view = tool_render.render_view("WebSearch", {"query": query}, language, {"visible_text": item.get("_visible_text", "")})
+        # item/started carries results=null (search still running); only a real
+        # list, an error or the completed marker means there is something to show.
+        if item.get("results") is not None or item.get("error") or item.get("_completed"):
+            tool_render.apply_result(view, "WebSearch", item.get("error") or "", bool(item.get("error")), language, results=item.get("results"))
+        return view.title, tool_render.to_html(view)
     if kind == "web_search":
         action = item.get("action") or {}
         if isinstance(action, dict):
@@ -642,16 +722,39 @@ def _item_label(item: dict, language: "str | None" = None) -> tuple[str, str]:
         return "🔍 WebSearch", _short(query)
     if kind == "mcp_tool_call":
         name = ".".join(filter(None, (item.get("server"), item.get("tool")))) or "Telegram tool"
+        tail = _mcp_name(item).rsplit('__', 1)[-1]
+        if tool_render is not None and hasattr(tool_render, 'apply_result') and tail in ('Grep','Glob','WebSearch') and (item.get('result') is not None or item.get('error')):
+            result = item.get('result')
+            if isinstance(result, dict): result = result.get('content') or result.get('contentItems') or result
+            view = tool_render.render_view(tail, item.get('arguments') or {}, language)
+            tool_render.apply_result(view, tail, _item_text(item.get('error') or result), bool(item.get('error')), language)
+            return view.title, tool_render.to_html(view)
+        rendered = _render_call(_mcp_name(item) or name, item.get("arguments") or {}, language, item.get("_visible_text", ""), item.get("_name_hints", {}))
+        if rendered is not None:
+            return rendered
         return f"🔧 {name}", _short(item.get("arguments") or "")
     if kind == "dynamic_tool_call":
         name = ".".join(filter(None, (item.get("namespace"), item.get("tool")))) or _text("tool", language)
+        tail = _mcp_name(item).rsplit('__', 1)[-1]
+        if tool_render is not None and hasattr(tool_render, 'apply_result') and tail in ('Grep','Glob','WebSearch') and (item.get('contentItems') is not None or item.get('error')):
+            view = tool_render.render_view(tail, item.get('arguments') or {}, language)
+            tool_render.apply_result(view, tail, _item_text(item.get('error') or item.get('contentItems')), bool(item.get('error')), language)
+            return view.title, tool_render.to_html(view)
+        rendered = _render_call(_mcp_name(item) or name, item.get("arguments") or {}, language, item.get("_visible_text", ""), item.get("_name_hints", {}))
+        if rendered is not None:
+            return rendered
         return f"🔧 {name}", _short(item.get("arguments") or "")
     if kind in ("collab_agent_tool_call", "sub_agent_activity"):
         name = item.get("tool") or item.get("kind") or _text("agent", language)
         content = item.get("prompt") or item.get("agentsStates") or item.get("status") or ""
         return _text("agent_label", language, name=name), _short(content)
+    if kind == "image_view" and tool_render is not None and hasattr(tool_render, "render_view"):
+        view = tool_render.render_view("image_view", {}, language, {"visible_text": item.get("_visible_text", "")})
+        return view.title, tool_render.to_html(view)
     if kind == "image_view":
-        return _text("image_view", language), _short(item.get("path") or "")
+        filename = Path(str(item.get("path") or "")).name
+        filename = re.sub(r"^[0-9a-fA-F]{32}_", "", filename)
+        return _text("image_view", language), _short(filename)
     if kind == "image_generation":
         return _text("image_generation", language), _short(item.get("failure") or "")
     if kind == "context_compaction":
@@ -685,7 +788,7 @@ def _item_result_blocks(item: dict, language: "str | None" = None) -> list[tuple
     if kind == "command_execution":
         output = item.get("aggregated_output") or item.get("aggregatedOutput")
         if output not in (None, ""):
-            blocks.append(("✅ StdOut", _short(output, 1800)))
+            blocks.append(("✅ StdOut", _short(tool_render.mask_secrets(output) if tool_render and hasattr(tool_render, "mask_secrets") else output, 1800)))
         exit_code = item.get("exit_code") if "exit_code" in item else item.get("exitCode")
         if exit_code is not None:
             try:
@@ -695,8 +798,14 @@ def _item_result_blocks(item: dict, language: "str | None" = None) -> list[tuple
             if not ok:
                 blocks.append(("❌ StdErr", f"Exit code {exit_code}"))
     elif kind == "mcp_tool_call":
+        name, arguments = _mcp_name(item), item.get("arguments") or {}
         if item.get("error"):
             error = item.get("error")
+            replacement = _render_result(name, arguments, _item_text(error), True, language)
+            if replacement is not None:
+                return replacement
+            if tool_render is not None and hasattr(tool_render, 'mask_secrets'):
+                error = tool_render.mask_secrets(error)
             blocks.append((_text("error", language), _short(error, 1200)))
         elif item.get("result") is not None:
             result = item.get("result")
@@ -708,9 +817,23 @@ def _item_result_blocks(item: dict, language: "str | None" = None) -> list[tuple
                 # suppress only the duplicate internal diagnostic in Telegram
                 # progress so it cannot cover the final answer.
                 return blocks
+            replacement = _render_result(name, arguments, _item_text(result), False, language)
+            if replacement is not None:
+                return replacement
+            if tool_render is not None and hasattr(tool_render, 'mask_secrets'):
+                result = tool_render.mask_secrets(result)
             blocks.append(("✅ " + _text("result", language), _short(result, 1600)))
-    elif kind == "dynamic_tool_call" and item.get("contentItems") is not None:
-        blocks.append(("📤 " + _text("result", language), _short(_item_text(item.get("contentItems")), 1600)))
+    elif kind == "dynamic_tool_call" and (item.get("contentItems") is not None or item.get("error") and tool_render is not None):
+        result = _item_text(item.get("contentItems") if item.get("contentItems") is not None else item.get("error"))
+        if _is_internal_tool_result(result):
+            return blocks
+        replacement = _render_result(_mcp_name(item), item.get("arguments") or {},
+                                     result, bool(item.get("error")), language)
+        if replacement is not None:
+            return replacement
+        if tool_render is not None and hasattr(tool_render, 'mask_secrets'):
+            result = tool_render.mask_secrets(result)
+        blocks.append(("📤 " + _text("result", language), _short(result, 1600)))
     return blocks
 
 
@@ -727,6 +850,7 @@ class TurnState:
         self.items: list[dict] = []
         self.generated_image_paths: list[str] = []
         self.reasoning: list[str] = []
+        self.name_hints: dict[str,str] = {}
         self.final_text = ""
         self.stream_text = ""
         self.reasoning_text = ""
@@ -750,6 +874,8 @@ class TurnState:
             # The final answer is still delivered whole and unaffected via
             # `answer()`/`final_text`, set independently at item/completed.
             thought = self.reasoning_text or (self.reasoning[-1] if self.reasoning else "")
+            if tool_render is not None and hasattr(tool_render, "mask_secrets"):
+                thought = tool_render.mask_secrets(thought)
             if thought:
                 # Same neutral writing marker as Claude's renderer.  The
                 # final answer may be preceded by a tool call, so calling it
@@ -759,12 +885,23 @@ class TurnState:
             item = self.current_item
             if item and item.get("type") not in ("agent_message", "reasoning"):
                 label, content = _item_label(item, self.language)
-                lines.append(f"{html.escape(label, quote=False)}:")
+                structured = tool_render is not None and hasattr(tool_render, "render_view") and item.get("type") in ("mcp_tool_call", "dynamic_tool_call", "file_change", "command_execution", "web_search", "image_view")
+                lines.append(content if structured else f"{html.escape(label, quote=False)}:")
+                if structured: content = ""
                 if content:
-                    lines.append(f"<pre>{html.escape(content, quote=False)}</pre>")
-                for result_label, result_content in _item_result_blocks(item, self.language):
-                    lines.append(f"{html.escape(result_label, quote=False)}:")
-                    lines.append(f"<pre>{html.escape(result_content, quote=False)}</pre>")
+                    escaped = html.escape(tool_render.mask_secrets(content) if tool_render and hasattr(tool_render, "mask_secrets") else content, quote=False)
+                    lines.append(escaped if item.get("type") in ("mcp_tool_call", "dynamic_tool_call")
+                                 and tool_render is not None else f"<pre>{escaped}</pre>")
+                inline_result = (structured and item.get('type') in ('mcp_tool_call','dynamic_tool_call')
+                                 and _mcp_name(item).rsplit('__', 1)[-1] in ('Grep','Glob','WebSearch')
+                                 and (item.get('result') is not None or item.get('contentItems') is not None or item.get('error')))
+                for result_label, result_content in ([] if inline_result else _item_result_blocks(item, self.language)):
+                    if item.get("type") in ("mcp_tool_call", "dynamic_tool_call") and tool_render is not None and not result_content:
+                        lines.append(html.escape(result_label, quote=False))
+                    else:
+                        lines.append(f"{html.escape(result_label, quote=False)}:")
+                        safe_result = tool_render.mask_secrets(result_content) if tool_render and hasattr(tool_render, "mask_secrets") else result_content
+                        lines.append(f"<pre>{html.escape(safe_result, quote=False)}</pre>")
             return "\n".join(lines)
 
     def progress(self) -> str:
@@ -814,6 +951,14 @@ class TurnState:
                     self.current_item["progress"] = params.get("message") or ""
             elif method in ("item/started", "item/updated", "item/completed"):
                 item = _normalize_item(params.get("item"))
+                if method == "item/completed":
+                    item["_completed"] = True
+                item["_visible_text"] = getattr(self, "visible_text", "")
+                item["_name_hints"] = dict(self.name_hints)
+                if item.get("tool") == "resolve_person" and method == "item/completed":
+                    raw = _item_text(item.get("result") or item.get("contentItems") or "")
+                    for ident, person in re.findall(r"id=(\d+),\s*(?:name|Name|имя|ім.я|аты):\s*([^,\n]+)", raw):
+                        self.name_hints[ident] = person.strip()
                 item_type = item.get("type")
                 # Protocol bookkeeping is not a model action.  In particular,
                 # rendering userMessage here was another path to the generic
@@ -834,7 +979,7 @@ class TurnState:
                         if self.stream_text.strip():
                             self.reasoning.append(self.stream_text.strip())
                         if self.reasoning_text.strip():
-                            self.reasoning.append(self.reasoning_text.strip())
+                            self.reasoning.append(tool_render.mask_secrets(self.reasoning_text.strip()) if tool_render and hasattr(tool_render, "mask_secrets") else self.reasoning_text.strip())
                         self.stream_text = ""
                         self.reasoning_text = ""
                         self.current_item = item
@@ -860,7 +1005,7 @@ class TurnState:
                         text = _item_text(item.get("text") or item.get("summary") or item.get("content"))
                         text = text or self.reasoning_text
                         if text:
-                            self.reasoning.append(text)
+                            self.reasoning.append(tool_render.mask_secrets(text) if tool_render and hasattr(tool_render, "mask_secrets") else text)
                         self.reasoning_text = ""
                         self.current_item = None
                     else:
@@ -969,7 +1114,10 @@ class ChatSession:
         self.client = self._new_client()
 
     def _new_client(self, restricted: bool = False):
-        extra_args = ["-c", "mcp_servers={}"] if restricted else ["-c", self._mcp_env_override]
+        extra_args = (["-c", "mcp_servers={}"] if restricted else [
+            "-c", self._mcp_env_override,
+            "-c", "mcp_servers.telegram_actions.tool_timeout_sec=700",
+        ])
         return AppServerClient(
             self._notification, lambda msg: log(f"{self.instance_id}:{self.chat_id} {msg}"),
             env=self._client_env, extra_args=extra_args,
@@ -1103,6 +1251,7 @@ class ChatSession:
                 raise AppServerError("session was reset")
             generation = self.generation
         state = TurnState(req_id, generation, language)
+        state.visible_text = question
         with self.lock:
             self.active = state
         if mode == "chat":

@@ -231,6 +231,9 @@ def test_classify_uses_a_fresh_restricted_client(monkeypatch, tmp_path):
     monkeypatch.setattr(w, "AppServerClient", ClassifyClient)
     session = w.ChatSession("instance", "42", w.SessionIndex(w.SESSIONS_FILE))
     ordinary_client = session.client
+    assert ordinary_client.kwargs["extra_args"][-2:] == [
+        "-c", "mcp_servers.telegram_actions.tool_timeout_sec=700",
+    ]
     session.handle({"request_id": "classify", "mode": "classify", "question": "yes?"})
 
     assert len(clients) == 2
