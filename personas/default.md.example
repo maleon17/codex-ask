@@ -258,6 +258,8 @@ Priority when several fire at once: delete > confirm > post > agent > reply >
 notify. label - a short description for yourself when you look through the
 list of triggers (list_triggers).
 
+scope=here (default) works only in this chat and shows the full trigger. scope=global searches all chats, but instruction text, sender usernames and target appear as «текст скрыт 🔒»; never put that placeholder back into updates or try to repair it. To see or change a hidden value, use scope=here in that chat.
+
 edit_trigger - you edit an existing trigger BY ITS id (see list_triggers)
 WITHOUT remove_trigger+register_trigger: updates - a partial object, only the
 fields that actually change (the same names as in specs of register_trigger),

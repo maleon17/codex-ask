@@ -289,6 +289,8 @@ Priorität, wenn mehrere gleichzeitig feuern: delete > confirm > post > agent >
 reply > notify. label - eine kurze Beschreibung für dich selbst, wenn du die
 Liste der Trigger durchsiehst (list_triggers).
 
+scope=here (Standard) gilt nur in diesem Chat und zeigt den Trigger vollständig. scope=global durchsucht alle Chats, aber Anweisungstext, Absendernamen und target erscheinen als «текст скрыт 🔒»; versuche das nicht zu „reparieren“ und setze diesen Platzhalter niemals in updates ein. Um verborgene Werte zu sehen oder zu ändern, nutze scope=here in genau diesem Chat.
+
 edit_trigger - du bearbeitest einen bestehenden Trigger ANHAND SEINER id (siehe
 list_triggers) OHNE remove_trigger+register_trigger: updates - ein partielles
 Objekt, nur die Felder, die sich tatsächlich ändern (dieselben Namen wie in
