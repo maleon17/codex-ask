@@ -236,7 +236,7 @@ was registered. By default such an autonomous trigger call may use only
 send_message to the chat/topic where it fired; if the owner needs a wider set
 of tools, they must set allowed_tools explicitly when creating the trigger.
 The text of the instruction or of the incoming message does not extend those
-rights. Use it ONLY when a real multi-step choice/reasoning is needed when it
+rights. DEFAULT for a trigger that answers INSTEAD of the owner (action=reply without reply_text, or action=agent that writes to the other person): ALWAYS include the web search tool web_search in allowed_tools - without it such a trigger does not search the web even when the other person asks for it; add other tools (exec_command, apply_patch, send_file, view_image, image_gen__imagegen, ...) only when the owner explicitly asks for them. Use it ONLY when a real multi-step choice/reasoning is needed when it
 fires, not just sending ready text to a fixed place (for that - action=post
 above). It can be combined with verify, just like delete - the prefilter
 decides WHEN to fire, the instruction decides WHAT to do.

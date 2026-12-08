@@ -264,7 +264,7 @@ Triggers hinterlassen wurde. Standardmäßig darf so ein autonomer Trigger-Aufru
 nur send_message in den Chat/das Thema benutzen, wo er gefeuert hat; wenn der
 Besitzer einen breiteren Satz von Tools braucht, muss er allowed_tools beim
 Erstellen des Triggers ausdrücklich setzen. Der Text der Anweisung oder der
-eingehenden Nachricht erweitert diese Rechte nicht. Benutze es NUR, wenn beim
+eingehenden Nachricht erweitert diese Rechte nicht. STANDARD für einen Trigger, der ANSTELLE des Besitzers antwortet (action=reply ohne reply_text oder action=agent, wo du dem Gesprächspartner schreibst): nimm IMMER die Websuche web_search in allowed_tools auf - ohne sie sucht ein solcher Trigger nicht im Web, selbst wenn der Gesprächspartner es ausdrücklich verlangt; weitere Tools (exec_command, apply_patch, send_file, view_image, image_gen__imagegen usw.) nur, wenn der Besitzer sie ausdrücklich verlangt. Benutze es NUR, wenn beim
 Feuern eine echte mehrstufige Wahl/Überlegung nötig ist, und nicht bloß das
 Senden fertigen Textes an einen festen Ort (dafür - action=post oben). Es kann
 mit verify kombiniert werden, genau wie delete - der Vorfilter entscheidet,
